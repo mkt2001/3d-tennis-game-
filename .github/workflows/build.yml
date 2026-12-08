@@ -1,0 +1,71 @@
+name: Build APK and Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Auto unzip project
+        id: unzip
+        run: |
+          ZIP=$(ls -1 *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP" ]; then echo "ERROR: repo root me .zip file nahi mili"; exit 1; fi
+          echo "Found zip: $ZIP"
+          rm -rf _unzipped && mkdir _unzipped
+          unzip -q "$ZIP" -d _unzipped
+          rm -rf _unzipped/__MACOSX
+          VERSION_FILE=$(find _unzipped -type f -path "*ProjectSettings/ProjectVersion.txt" | head -n 1)
+          if [ -z "$VERSION_FILE" ]; then echo "ERROR: Unity project (ProjectSettings/ProjectVersion.txt) zip me nahi mila"; exit 1; fi
+          PROJECT_DIR=$(dirname "$(dirname "$VERSION_FILE")")
+          echo "Unity project folder: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android APK
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+        with:
+          projectPath: ${{ steps.unzip.outputs.project_dir }}
+          unityVersion: auto
+          targetPlatform: Android
+          buildMethod: UT3D.EditorTools.BuildScript.BuildAndroid
+          androidExportType: androidPackage
+          allowDirtyBuild: true
+
+      - name: Collect APK
+        run: |
+          mkdir -p release_out
+          find . -name "*.apk" -not -path "./release_out/*" -exec cp {} release_out/UltimateTennis3D.apk \; -quit
+          ls -lh release_out
+          if [ ! -f release_out/UltimateTennis3D.apk ]; then echo "ERROR: APK nahi bani"; exit 1; fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UltimateTennis3D-apk
+          path: release_out/UltimateTennis3D.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Ultimate Tennis 3D build ${{ github.run_number }}
+          files: release_out/UltimateTennis3D.apk
