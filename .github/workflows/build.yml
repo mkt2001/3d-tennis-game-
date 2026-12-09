@@ -1,4 +1,4 @@
-name: Build APK and Release
+name: Build Godot APK and Release
 
 on:
   workflow_dispatch:
@@ -11,51 +11,76 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
+    container:
+      image: barichello/godot-ci:4.3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Find project (auto unzip if a .zip is present)
+        id: proj
+        shell: bash
         run: |
-          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
-          df -h /
+          ZIP=$(ls -1 *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Found zip: $ZIP"
+            rm -rf _unzipped && mkdir _unzipped
+            unzip -q "$ZIP" -d _unzipped
+            rm -rf _unzipped/__MACOSX
+            GD=$(find _unzipped -name project.godot | head -n 1)
+          else
+            GD=$(find . -name project.godot -not -path "./.git/*" | head -n 1)
+          fi
+          if [ -z "$GD" ]; then echo "ERROR: project.godot nahi mila"; exit 1; fi
+          DIR=$(dirname "$GD")
+          echo "Godot project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Auto unzip project
-        id: unzip
+      - name: Setup Godot templates, Android SDK settings, debug keystore
+        shell: bash
         run: |
-          ZIP=$(ls -1 *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP" ]; then echo "ERROR: repo root me .zip file nahi mili"; exit 1; fi
-          echo "Found zip: $ZIP"
-          rm -rf _unzipped && mkdir _unzipped
-          unzip -q "$ZIP" -d _unzipped
-          rm -rf _unzipped/__MACOSX
-          VERSION_FILE=$(find _unzipped -type f -path "*ProjectSettings/ProjectVersion.txt" | head -n 1)
-          if [ -z "$VERSION_FILE" ]; then echo "ERROR: Unity project (ProjectSettings/ProjectVersion.txt) zip me nahi mila"; exit 1; fi
-          PROJECT_DIR=$(dirname "$(dirname "$VERSION_FILE")")
-          echo "Unity project folder: $PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          mkdir -p ~/.local/share/godot/export_templates ~/.config/godot
+          if [ -d /root/.local/share/godot/export_templates/4.3.stable ]; then
+            cp -r /root/.local/share/godot/export_templates/4.3.stable ~/.local/share/godot/export_templates/4.3.stable
+          fi
+          ls ~/.local/share/godot/export_templates/ || true
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android -keystore ~/debug.keystore -storepass android -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/lib/android-sdk}}"
+          JAVA_HOME_DIR="$(dirname "$(dirname "$(readlink -f "$(which javac)")")")"
+          echo "SDK=$SDK  JAVA=$JAVA_HOME_DIR"
+          for f in editor_settings-4.tres editor_settings-4.3.tres; do
+            cat > ~/.config/godot/$f <<EOF
+          [gd_resource type="EditorSettings" format=3]
 
-      - name: Build Android APK
-        uses: game-ci/unity-builder@v4
-        env:
-          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
-          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
-          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
-        with:
-          projectPath: ${{ steps.unzip.outputs.project_dir }}
-          unityVersion: auto
-          targetPlatform: Android
-          buildMethod: UT3D.EditorTools.BuildScript.BuildAndroid
-          androidExportType: androidPackage
-          allowDirtyBuild: true
+          [resource]
+          export/android/android_sdk_path = "$SDK"
+          export/android/java_sdk_path = "$JAVA_HOME_DIR"
+          export/android/debug_keystore = "$HOME/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+          done
+
+      - name: Import assets
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: godot --headless --import || true
+
+      - name: Export Android APK
+        shell: bash
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: |
+          mkdir -p build
+          godot --headless --verbose --export-debug "Android" build/UltimateTennis3D.apk
+          ls -lh build
 
       - name: Collect APK
+        shell: bash
         run: |
           mkdir -p release_out
-          find . -name "*.apk" -not -path "./release_out/*" -exec cp {} release_out/UltimateTennis3D.apk \; -quit
+          cp "${{ steps.proj.outputs.dir }}/build/UltimateTennis3D.apk" release_out/UltimateTennis3D.apk
           ls -lh release_out
-          if [ ! -f release_out/UltimateTennis3D.apk ]; then echo "ERROR: APK nahi bani"; exit 1; fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
